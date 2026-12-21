@@ -2,8 +2,31 @@ import type { ForgeConfig } from '@electron-forge/shared-types';
 import { MakerSquirrel } from '@electron-forge/maker-squirrel';
 import { MakerZIP } from '@electron-forge/maker-zip';
 import { VitePlugin } from '@electron-forge/plugin-vite';
-import { existsSync } from 'fs';
-import { resolve } from 'path';
+import { cpSync, existsSync, readFileSync } from 'fs';
+import { join, resolve } from 'path';
+
+// Modules the main process require()s at runtime because vite.main.config.ts
+// marks them external. The Forge Vite plugin packages only .vite/, so without
+// the packageAfterCopy hook below they are missing from the installed app.
+const RUNTIME_MODULES = ['koffi', 'h5wasm'];
+
+// Copy a module and its runtime dependencies into the packaged app's node_modules.
+// Optional dependencies are followed when installed: koffi 3 ships its native
+// binary as a per-platform optional package (@koromix/koffi-<platform>-<arch>),
+// and npm installs only the one matching this machine.
+function copyModuleTree(name: string, buildPath: string, seen = new Set<string>(), optional = false): void {
+  if (seen.has(name)) return;
+  seen.add(name);
+  const src = resolve(__dirname, 'node_modules', name);
+  if (!existsSync(src)) {
+    if (optional) return;
+    throw new Error(`Runtime module not installed: ${name} (run npm ci)`);
+  }
+  cpSync(src, join(buildPath, 'node_modules', name), { recursive: true, dereference: true });
+  const pkg = JSON.parse(readFileSync(join(src, 'package.json'), 'utf8'));
+  for (const dep of Object.keys(pkg.dependencies ?? {})) copyModuleTree(dep, buildPath, seen);
+  for (const dep of Object.keys(pkg.optionalDependencies ?? {})) copyModuleTree(dep, buildPath, seen, true);
+}
 
 const libExt    = process.platform === 'win32' ? '.dll' : process.platform === 'darwin' ? '.dylib' : '.so';
 const libPrefix = process.platform === 'win32' ? '' : 'lib';
@@ -43,16 +66,22 @@ const config: ForgeConfig = {
 
       // OpenMP runtime — not present on stock macOS or Windows.
       // On macOS: libomp.dylib (copied from Homebrew by CMake).
-      // On Windows: vcomp140.dll (Visual C++ OpenMP runtime, copied from VS Redist by CMake).
+      // On Windows: libomp.dll (LLVM OpenMP runtime, copied from the LLVM install by CMake).
+      //   Never vcomp140.dll: both native DLLs share one process and must use one runtime.
       // On Linux: libgomp is a system package; not bundled.
       ...opt('../build/Release/bin/libomp.dylib'),   // macOS
-      ...opt('../build/Release/bin/vcomp140.dll'),   // Windows
+      ...opt('../build/Release/bin/libomp.dll'),     // Windows
 
       '../resources/test1refl.txt',
     ],
   },
   rebuildConfig: {
     onlyModules: ['koffi'],
+  },
+  hooks: {
+    packageAfterCopy: async (_forgeConfig, buildPath) => {
+      for (const m of RUNTIME_MODULES) copyModuleTree(m, buildPath);
+    },
   },
   makers,
   plugins: [

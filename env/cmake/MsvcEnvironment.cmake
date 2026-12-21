@@ -1,4 +1,5 @@
-# Ensures cl.exe/rc.exe/mt.exe are resolvable, running vcvarsall.bat if needed.
+# Selects clang-cl as the compiler and ensures the MSVC headers/libs and
+# rc.exe/mt.exe are resolvable, running vcvarsall.bat if needed.
 # Use as VCPKG_CHAINLOAD_TOOLCHAIN_FILE on Windows.
 #
 # If a VS dev environment is already active (VS Code CMake Tools kit,
@@ -13,9 +14,22 @@ if(NOT WIN32)
   return()
 endif()
 
-find_program(_cl_on_path cl.exe)
-if(_cl_on_path)
-  message(STATUS "MSVC environment already active (cl.exe found on PATH: ${_cl_on_path})")
+# The compiler is clang-cl from a standalone LLVM install (not cl.exe), so
+# OpenMP comes from LLVM's redistributable libomp.dll. MSVC still supplies
+# the headers, libraries and Windows SDK.
+find_program(STOCHFIT_CLANG_CL clang-cl.exe
+  HINTS "$ENV{ProgramFiles}/LLVM/bin" "C:/Program Files/LLVM/bin")
+if(NOT STOCHFIT_CLANG_CL)
+  message(FATAL_ERROR "clang-cl.exe not found. Install LLVM (winget install LLVM.LLVM).")
+endif()
+set(CMAKE_C_COMPILER   "${STOCHFIT_CLANG_CL}" CACHE FILEPATH "C compiler"   FORCE)
+set(CMAKE_CXX_COMPILER "${STOCHFIT_CLANG_CL}" CACHE FILEPATH "C++ compiler" FORCE)
+
+# Check the live environment, not a cached find_program() result: a cached
+# cl.exe path survives into later reconfigures run from a plain shell, where
+# INCLUDE/LIB are unset, and the build then fails to find <cstdint> etc.
+if(DEFINED ENV{VCToolsInstallDir} AND DEFINED ENV{INCLUDE} AND DEFINED ENV{LIB})
+  message(STATUS "MSVC environment already active (VCToolsInstallDir=$ENV{VCToolsInstallDir})")
   return()
 endif()
 
@@ -60,6 +74,7 @@ file(WRITE "${_vcvars_bat}"
   "@echo off\r\n"
   "call \"${VCVARSALL}\" x64 >nul 2>&1\r\n"
   "echo VCTOOLS=%VCToolsInstallDir%\r\n"
+  "echo VCREDIST=%VCToolsRedistDir%\r\n"
   "echo SDKBIN=%WindowsSdkBinPath%\r\n"
   "echo SDKVERBIN=%WindowsSdkVerBinPath%\r\n"
   "echo VCLIB=%LIB%\r\n"
@@ -83,6 +98,7 @@ macro(extract_vcvar label outvar)
 endmacro()
 
 extract_vcvar(VCTOOLS   _vc_tools)
+extract_vcvar(VCREDIST  _vc_redist)
 extract_vcvar(SDKBIN    _sdk_bin)
 extract_vcvar(SDKVERBIN _sdk_verbin)
 extract_vcvar(VCLIB     _vc_lib)
@@ -116,18 +132,19 @@ endif()
 set(ENV{LIB}     "${_vc_lib}")
 set(ENV{INCLUDE} "${_vc_include}")
 set(ENV{PATH}    "${_vc_path}")
+# Mark the environment active for nested CMake runs (try_compile)
+set(ENV{VCToolsInstallDir} "${_vc_tools}")
+set(ENV{VCToolsRedistDir}  "${_vc_redist}")
 
 # Also inject include and lib paths explicitly into CMake so Ninja picks them up
 # (ENV vars are not propagated to Ninja subprocesses at build time)
 include_directories(SYSTEM ${_vc_include})
 link_directories(${_vc_lib})
 
-# Set compiler tools as CMake cache entries
-set(CMAKE_C_COMPILER   "${_vc_tools}/bin/HostX64/x64/cl.exe" CACHE FILEPATH "C compiler"   FORCE)
-set(CMAKE_CXX_COMPILER "${_vc_tools}/bin/HostX64/x64/cl.exe" CACHE FILEPATH "C++ compiler" FORCE)
+# Set SDK tools as CMake cache entries (compilers were set to clang-cl above)
 set(CMAKE_RC_COMPILER  "${_sdk_bin}/x64/rc.exe"              CACHE FILEPATH "RC compiler"  FORCE)
 set(CMAKE_MT           "${_sdk_bin}/x64/mt.exe"              CACHE FILEPATH "Manifest tool" FORCE)
 
 message(STATUS "MSVC environment ready")
-message(STATUS "  cl: ${_vc_tools}/bin/HostX64/x64/cl.exe")
+message(STATUS "  compiler: ${STOCHFIT_CLANG_CL}")
 message(STATUS "  rc: ${_sdk_bin}/x64/rc.exe")

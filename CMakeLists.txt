@@ -69,6 +69,14 @@ if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(OpenMP_ROOT "/opt/homebrew/opt/libomp")
 endif()
 
+if(WIN32)
+    # Pin FindOpenMP to LLVM's libomp.lib (next to clang-cl). Left to search
+    # on its own it finds MSVC's lib/x64/libomp.lib first via LIB, which
+    # imports Microsoft's non-redistributable libomp140.x86_64.dll instead.
+    get_filename_component(_llvm_lib "${CMAKE_CXX_COMPILER}/../../lib/libomp.lib" ABSOLUTE)
+    set(OpenMP_libomp_LIBRARY "${_llvm_lib}" CACHE FILEPATH "LLVM OpenMP import library" FORCE)
+endif()
+
 find_package(OpenMP)
 find_package(GTest REQUIRED)
 find_package(tl-expected CONFIG REQUIRED)
@@ -151,36 +159,43 @@ endif()
 # ${CMAKE_DL_LIBS} is empty on Windows/macOS; provides -ldl on Linux for dlopen.
 target_link_libraries(stochfit_core PUBLIC tl::expected ${CMAKE_DL_LIBS})
 
-# ── Copy OpenMP runtime DLL on MSVC so executables run without a full VS install ─
-# vcomp140.dll lives in the VS Redist directory which is not on PATH by default.
-# Copying it to the output dir ensures mirefl, stochfit_tests, and stochfit.dll
-# all find it at runtime (CI and end-user machines alike).
-if(MSVC AND OpenMP_CXX_FOUND)
-    # VCToolsRedistDir is set by vcvarsall.bat / ilammy/msvc-dev-cmd.
-    # Derive it from VCToolsInstallDir as a fallback (.../Tools/MSVC/ -> .../Redist/MSVC/).
-    if(NOT "$ENV{VCToolsRedistDir}" STREQUAL "")
-        set(_redist "$ENV{VCToolsRedistDir}")
-    elseif(NOT "$ENV{VCToolsInstallDir}" STREQUAL "")
-        string(REPLACE "\\Tools\\MSVC\\" "\\Redist\\MSVC\\" _redist "$ENV{VCToolsInstallDir}")
-        string(REPLACE "/Tools/MSVC/"    "/Redist/MSVC/"    _redist "${_redist}")
+# ── Windows OpenMP runtime: LLVM libomp only ──────────────────────────────────
+# stochfit.dll and levmardll.dll load into the same Electron process, so they
+# must share one OpenMP runtime. We standardise on LLVM's libomp.dll (clang-cl),
+# matching macOS. MSVC's vcomp140.dll is OpenMP 2.0 only, and MSVC's own
+# /openmp:llvm runtime (libomp140.x86_64.dll) is not redistributable.
+if(WIN32)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR
+            "Windows builds must use clang-cl so OpenMP comes from LLVM libomp.dll "
+            "(found ${CMAKE_CXX_COMPILER_ID}: ${CMAKE_CXX_COMPILER}). "
+            "Install LLVM and configure with -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl "
+            "(the windows presets do this).")
     endif()
-    if(DEFINED _redist)
-        file(TO_CMAKE_PATH "${_redist}" _redist)
-        find_file(VCOMP_DLL NAMES vcomp140.dll
-            PATHS
-                "${_redist}/x64/Microsoft.VC143.OPENMP"
-                "${_redist}/x64/Microsoft.VC142.OPENMP"
-            NO_DEFAULT_PATH)
+    if(NOT OpenMP_CXX_FOUND)
+        message(FATAL_ERROR "OpenMP not found for clang-cl — is LLVM's lib/libomp.lib installed?")
     endif()
-    if(VCOMP_DLL)
-        message(STATUS "Will copy OpenMP DLL: ${VCOMP_DLL}")
-        add_custom_command(TARGET stochfit_core POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${VCOMP_DLL}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-            COMMENT "Copying OpenMP runtime DLL (vcomp140.dll)")
-    else()
-        message(STATUS "OpenMP DLL not found in Redist — add VS Redist/x64/Microsoft.VC143.OPENMP to PATH if smoke test fails")
+    # libomp.dll ships next to clang-cl.exe in LLVM's bin directory.
+    get_filename_component(_llvm_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    # OpenMP::OpenMP_CXX must link LLVM's import lib (pinned before find_package).
+    # Also block clang-cl's by-name /defaultlib:libomp.lib, which the linker
+    # could otherwise resolve to MSVC's copy on LIB.
+    get_target_property(_omp_libs OpenMP::OpenMP_CXX INTERFACE_LINK_LIBRARIES)
+    if(NOT _omp_libs STREQUAL "${_llvm_lib}")
+        message(FATAL_ERROR "OpenMP links '${_omp_libs}', expected LLVM's ${_llvm_lib}")
     endif()
+    target_link_options(stochfit_core PUBLIC "/NODEFAULTLIB:libomp.lib")
+    find_file(LIBOMP_DLL NAMES libomp.dll PATHS "${_llvm_bin}" NO_DEFAULT_PATH)
+    if(NOT LIBOMP_DLL)
+        message(FATAL_ERROR "libomp.dll not found next to ${CMAKE_CXX_COMPILER}")
+    endif()
+    message(STATUS "Will copy OpenMP DLL: ${LIBOMP_DLL}")
+    add_custom_command(TARGET stochfit_core POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${LIBOMP_DLL}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+        # Remove any vcomp140.dll left by an older MSVC build so it can't be packaged
+        COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/vcomp140.dll"
+        COMMENT "Copying OpenMP runtime DLL (libomp.dll)")
 endif()
 
 # ── stochfit_dll (shared lib — FFI exports only, loaded by Electron) ──────────

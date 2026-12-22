@@ -44,6 +44,23 @@ jobs:
         with:
           arch: x64
 
+      # The runner image's LLVM lags behind its MSVC STL (STL1000 "expected Clang 22
+      # or newer"). Install current LLVM: clang-cl + its redistributable libomp.dll.
+      - name: Install LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco upgrade llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $v = & "C:\Program Files\LLVM\bin\clang-cl.exe" --version | Select-Object -First 1
+          Write-Host $v
+          if ($v -notmatch 'clang version (\d+)' -or [int]$Matches[1] -lt 22) {
+            Write-Error "Need clang >= 22, got: $v"; exit 1
+          }
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libomp.dll")) {
+            Write-Error "LLVM install lacks libomp.dll"; exit 1
+          }
+
       - name: Cache vcpkg
         uses: actions/cache@v5
         with:
